@@ -227,6 +227,64 @@ static AVX2 inline void store_avx2_pair(uint64_t *output, size_t stride,
 #define SIMD_USE_BOOTSTRAP(plan, count, initial, distance) use_avx2_bootstrap(plan, initial)
 #include "seed_simd_kernel.inc"
 
+/* Use two independent four-stripe groups to overlap their rolling updates. */
+typedef struct avx2_dual {
+    __m256i first;
+    __m256i second;
+} avx2_dual;
+
+static AVX2 SEED_INLINE avx2_dual splat_avx2_dual(uint64_t word) {
+    const __m256i value = _mm256_set1_epi64x(word);
+    return (avx2_dual){value, value};
+}
+
+static AVX2 SEED_INLINE avx2_dual load_avx2_dual(const uint64_t *words) {
+    return (avx2_dual){_mm256_loadu_si256((const __m256i_u *)words),
+                       _mm256_loadu_si256((const __m256i_u *)(words + 4))};
+}
+
+static AVX2 SEED_INLINE avx2_dual and_avx2_dual(avx2_dual a, avx2_dual b) {
+    return (avx2_dual){_mm256_and_si256(a.first, b.first),
+                       _mm256_and_si256(a.second, b.second)};
+}
+
+static AVX2 SEED_INLINE avx2_dual merge_avx2_dual(avx2_dual history, avx2_dual mask,
+                                               avx2_dual newest) {
+    return (avx2_dual){
+        _mm256_or_si256(_mm256_and_si256(history.first, mask.first), newest.first),
+        _mm256_or_si256(_mm256_and_si256(history.second, mask.second), newest.second)
+    };
+}
+
+static AVX2 SEED_INLINE avx2_dual decode_avx2_dual(const char *base, size_t stride) {
+    return (avx2_dual){decode_avx2(base, stride), decode_avx2(base + 4 * stride, stride)};
+}
+
+static AVX2 SEED_INLINE void store_avx2_dual_pair(uint64_t *output, size_t stride,
+                                                 avx2_dual a, avx2_dual b) {
+    store_avx2_pair(output, stride, a.first, b.first);
+    store_avx2_pair(output + 4 * stride, stride, a.second, b.second);
+}
+
+#define SIMD_NAME encode_avx2_dual
+#define SIMD_TARGET AVX2
+#define SIMD_VECTOR avx2_dual
+#define SIMD_LANES 8
+#define SIMD_FIXED_DISTANCE 3
+#define SIMD_SPLAT splat_avx2_dual
+#define SIMD_LOAD load_avx2_dual
+#define SIMD_AND and_avx2_dual
+#define SIMD_MERGE merge_avx2_dual
+#define SIMD_SHL(v, n) \
+    ((avx2_dual){_mm256_slli_epi64((v).first, n), _mm256_slli_epi64((v).second, n)})
+#define SIMD_SHR(v, n) \
+    ((avx2_dual){_mm256_srli_epi64((v).first, n), _mm256_srli_epi64((v).second, n)})
+#define SIMD_DECODE decode_avx2_dual
+#define SIMD_STORE_PAIR store_avx2_dual_pair
+#define SIMD_BOOTSTRAP encode_bootstrap
+#define SIMD_USE_BOOTSTRAP(plan, count, initial, distance) use_avx2_bootstrap(plan, initial)
+#include "seed_simd_kernel.inc"
+
 /* Whole cache-line output stripes allow the write-combining buffers to
  * combine two adjacent 32-byte non-temporal stores. */
 static AVX2 inline void store_avx2_stream(uint64_t *output, size_t stride,
@@ -260,10 +318,14 @@ static AVX2 inline void store_avx2_stream(uint64_t *output, size_t stride,
 #define AVX2_STREAM_MIN_KEYS (8u * 1024u * 1024u)
 #endif
 
+enum { AVX2_DUAL_MIN_KEYS = 8192, AVX2_DUAL_MAX_KEYS = 262144 };
+
 static void encode_avx2_dispatch(const spaced_seed_plan *plan, const char *dna,
                                  uint64_t *output, size_t count, size_t distance) {
     if (count >= AVX2_STREAM_MIN_KEYS) {
         encode_avx2_stream(plan, dna, output, count, distance);
+    } else if (distance == 3 && count >= AVX2_DUAL_MIN_KEYS && count <= AVX2_DUAL_MAX_KEYS) {
+        encode_avx2_dual(plan, dna, output, count);
     } else {
         encode_avx2(plan, dna, output, count, distance);
     }

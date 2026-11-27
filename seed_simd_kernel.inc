@@ -167,6 +167,12 @@ static SIMD_TARGET SEED_INLINE void SEED_KERNEL(_encode)(
 #endif
 }
 
+#ifdef SIMD_FIXED_DISTANCE
+static SIMD_TARGET void SIMD_NAME(const spaced_seed_plan *plan, const char *dna,
+                                  uint64_t *output, size_t count) {
+    SEED_KERNEL(_encode)(plan, dna, output, count, SIMD_FIXED_DISTANCE);
+}
+#else
 static SIMD_TARGET void SIMD_NAME(const spaced_seed_plan *plan, const char *dna,
                                   uint64_t *output, size_t count, size_t distance) {
     switch (distance) {
@@ -176,6 +182,7 @@ static SIMD_TARGET void SIMD_NAME(const spaced_seed_plan *plan, const char *dna,
         case 4: SEED_KERNEL(_encode)(plan, dna, output, count, 4); break;
     }
 }
+#endif
 
 #undef SEED_KERNEL
 #undef SEED_JOIN
@@ -184,6 +191,7 @@ static SIMD_TARGET void SIMD_NAME(const spaced_seed_plan *plan, const char *dna,
 #undef SIMD_TARGET
 #undef SIMD_VECTOR
 #undef SIMD_LANES
+#undef SIMD_FIXED_DISTANCE
 #undef SIMD_SPLAT
 #undef SIMD_LOAD
 #undef SIMD_AND

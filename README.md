@@ -32,7 +32,7 @@ to the window starting at input index `i`.
 | Target | Kernel | Selection |
 | --- | --- | --- |
 | x86-64 | AVX-512F + AVX-512BW, eight streams | Runtime CPU and OS feature detection |
-| x86-64 | AVX2, four streams | Runtime fallback on GCC, Clang, and Rust |
+| x86-64 | AVX2, four or eight streams | Runtime fallback on GCC, Clang, and Rust |
 | AArch64 | Arm NEON, two streams | Little-endian builds with NEON enabled |
 | WebAssembly | SIMD128, two or four streams | Build with SIMD128 enabled |
 | Any | Scalar | Available explicitly and as a fallback |
@@ -48,12 +48,13 @@ extract the upper halves directly after pairing consecutive windows.
 
 On short AVX2 inputs, the encoder can finish each stripe with a two-, four-,
 or six-step SIMD block. It uses full eight-step blocks for larger cached
-outputs. At 64 MiB of keys, AVX2 switches to non-temporal stores with
-64-byte-aligned stripes. WebAssembly SIMD128 combines four validation vectors
-before checking the result, processing 64 input bytes per check. For spaced
-patterns with three or four lookback steps, it can initialize four adjacent
-windows in parallel, packing four selected bases per vector multiply. It
-uses four rolling streams at 8,192 output keys and two on shorter inputs.
+outputs. Patterns with a maximum lookback of three bases use eight streams
+from 8,192 through 262,144 keys. At 64 MiB of keys, AVX2 uses non-temporal
+stores with 64-byte-aligned stripes. WebAssembly SIMD128 combines four
+validation vectors before checking the result, processing 64 input bytes per
+check. With a maximum lookback of three or four bases, it can initialize four
+adjacent windows in parallel, packing four selected bases per vector multiply.
+It uses four rolling streams at 8,192 output keys and two on shorter inputs.
 
 ## C and C++ builds
 
@@ -180,10 +181,10 @@ validation and ordered output stores.
 
 | Input bases | C/C++ AVX2, ns/key | Rust AVX2, ns/key |
 | ---: | ---: | ---: |
-| 150 | 0.594 | 0.762 |
+| 150 | 0.604 | 0.781 |
 | 240 | 0.422 | 0.518 |
-| 65,536 | 0.237 | 0.239 |
-| 1,048,576 | 0.266 | 0.269 |
+| 65,536 | 0.212 | 0.213 |
+| 1,048,576 | 0.267 | 0.269 |
 | 16,777,216 | 0.291 | 0.294 |
 
 Under Node 24 on the same machine, the Wasm SIMD128 build took 1.060 ns/key

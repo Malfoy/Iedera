@@ -118,6 +118,9 @@ macro_rules! store_pair_if {
     (wasm_four, $output:expr, $stride:expr, $($vectors:expr),+) => {
         store_pair_if!(pair, $output, $stride, $($vectors),+);
     };
+    (dual, $output:expr, $stride:expr, $($vectors:expr),+) => {
+        store_pair_if!(pair, $output, $stride, $($vectors),+);
+    };
     ($stores:ident, $output:expr, $stride:expr, $($vectors:expr),+) => {};
 }
 
@@ -186,6 +189,9 @@ macro_rules! dispatch_alternate_if {
         if $output.len() >= STREAM_MIN_KEYS {
             return unsafe { streaming::run($seed, $dna, $output) };
         }
+        if use_dual_stripes($seed.max_distance, $output.len()) {
+            return unsafe { dual::run($seed, $dna, $output) };
+        }
     };
     (wasm_two, $seed:expr, $dna:expr, $output:expr) => {
         if $output.len() >= FOUR_STRIPE_MIN_KEYS {
@@ -210,7 +216,7 @@ macro_rules! finish_kernel {
 }
 
 // Each instantiation supplies the vector operations and transposes for one ISA.
-macro_rules! rolling_kernel {
+macro_rules! rolling_encoder {
     ($feature:literal, $vector:ty, $lanes:tt, $stores:ident, $accelerate_bootstrap:literal) => {
         #[inline]
         #[target_feature(enable = $feature)]
@@ -372,6 +378,12 @@ macro_rules! rolling_kernel {
             let tail = prefix + $lanes * stride;
             finish_kernel!($stores, DISTANCE, seed, dna, output, tail);
         }
+    };
+}
+
+macro_rules! rolling_kernel {
+    ($feature:literal, $vector:ty, $lanes:tt, $stores:ident, $accelerate_bootstrap:literal) => {
+        rolling_encoder!($feature, $vector, $lanes, $stores, $accelerate_bootstrap);
 
         #[inline]
         #[target_feature(enable = $feature)]

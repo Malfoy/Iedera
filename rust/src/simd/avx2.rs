@@ -170,7 +170,14 @@ rolling_kernel!("avx2", __m256i, 4, pair, true);
 // Narrower stripes reduce scalar tail work on short inputs. Full-width cached
 // stripes perform better as the output grows, until streaming stores take over.
 const PARTIAL_BLOCK_LIMIT_KEYS: usize = 8192;
+const DUAL_MAX_KEYS: usize = 262_144;
 const STREAM_MIN_KEYS: usize = 8 * 1024 * 1024;
+
+#[inline]
+fn use_dual_stripes(distance: usize, count: usize) -> bool {
+    // Two AVX2 register chains lift the distance-three throughput for cached outputs.
+    distance == 3 && (PARTIAL_BLOCK_LIMIT_KEYS..=DUAL_MAX_KEYS).contains(&count)
+}
 
 mod streaming {
     use super::{and, decode, load, merge, shift_left, shift_right, splat, valid};
@@ -225,25 +232,172 @@ mod streaming {
     rolling_kernel!("avx2", __m256i, 4, stream, true);
 }
 
+mod dual {
+    use super::valid;
+    use crate::Seed;
+    use core::arch::x86_64::*;
+
+    #[derive(Clone, Copy)]
+    struct Pair(__m256i, __m256i);
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn splat(value: u64) -> Pair {
+        let word = super::splat(value);
+        Pair(word, word)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load(address: *const u64) -> Pair {
+        unsafe { Pair(super::load(address), super::load(address.add(4))) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn and(a: Pair, b: Pair) -> Pair {
+        Pair(super::and(a.0, b.0), super::and(a.1, b.1))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn merge(history: Pair, mask: Pair, newest: Pair) -> Pair {
+        Pair(
+            super::merge(history.0, mask.0, newest.0),
+            super::merge(history.1, mask.1, newest.1),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn shift_left<const BITS: i32>(bits: Pair) -> Pair {
+        Pair(
+            super::shift_left::<BITS>(bits.0),
+            super::shift_left::<BITS>(bits.1),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn shift_right<const BITS: i32>(bits: Pair) -> Pair {
+        Pair(
+            super::shift_right::<BITS>(bits.0),
+            super::shift_right::<BITS>(bits.1),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn decode(dna: *const u8, stride: usize) -> Pair {
+        unsafe {
+            Pair(
+                super::decode(dna, stride),
+                super::decode(dna.add(4 * stride), stride),
+            )
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_pair(output: *mut u64, stride: usize, a: Pair, b: Pair) {
+        unsafe {
+            super::store_pair(output, stride, a.0, b.0);
+            super::store_pair(output.add(4 * stride), stride, a.1, b.1);
+        }
+    }
+
+    rolling_encoder!("avx2", Pair, 8, dual, true);
+
+    /// Requires AVX2, three historical keys, and a full output slice.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn run(
+        seed: &Seed,
+        dna: &[u8],
+        output: &mut [u64],
+    ) -> Result<(), crate::Error> {
+        if !valid(dna) {
+            return Err(crate::Error::InvalidDna);
+        }
+        encode::<3, false>(seed, dna, output);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Backend, IEDERA_ALTERNATE_PATTERN, IEDERA_PATTERN, Kernel};
 
-    #[test]
-    fn forced_streaming_for_all_output_alignments() {
-        if !std::is_x86_feature_detected!("avx2") {
-            return;
-        }
+    fn random_dna(length: usize) -> Vec<u8> {
         let mut state = 2026u64;
-        let dna: Vec<_> = (0..320)
+        (0..length)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
                 b"ACGTacgt"[(state & 7) as usize]
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn cached_dispatch_boundaries_match_scalar() {
+        let counts = [
+            PARTIAL_BLOCK_LIMIT_KEYS - 1,
+            PARTIAL_BLOCK_LIMIT_KEYS,
+            PARTIAL_BLOCK_LIMIT_KEYS + 1,
+            DUAL_MAX_KEYS - 1,
+            DUAL_MAX_KEYS,
+            DUAL_MAX_KEYS + 1,
+        ];
+        for distance in 1..=4 {
+            assert_eq!(
+                counts.map(|count| use_dual_stripes(distance, count)),
+                [
+                    false,
+                    distance == 3,
+                    distance == 3,
+                    distance == 3,
+                    distance == 3,
+                    false
+                ],
+            );
+        }
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut dna = random_dna(DUAL_MAX_KEYS + IEDERA_ALTERNATE_PATTERN.len());
+        for pattern in [IEDERA_PATTERN, IEDERA_ALTERNATE_PATTERN] {
+            let seed = Seed::new(pattern).unwrap();
+            for count in counts {
+                let input = &dna[..count + pattern.len() - 1];
+                let mut expected = vec![0; count];
+                let mut output = vec![17; count + 2];
+                seed.encode(input, &mut expected, Backend::Scalar).unwrap();
+                unsafe { run(&seed, input, &mut output[1..=count]) }.unwrap();
+                assert_eq!(&output[1..=count], expected);
+                assert_eq!([output[0], output[count + 1]], [17, 17]);
+            }
+        }
+
+        let count = PARTIAL_BLOCK_LIMIT_KEYS;
+        let input = &mut dna[..count + IEDERA_PATTERN.len() - 1];
+        input[102] = b'N';
+        let mut output = vec![17; count];
+        let seed = Seed::new(IEDERA_PATTERN).unwrap();
+        assert_eq!(
+            unsafe { run(&seed, input, &mut output) },
+            Err(crate::Error::InvalidDna)
+        );
+        assert!(output.iter().all(|&key| key == 17));
+    }
+
+    #[test]
+    fn forced_streaming_for_all_output_alignments() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let dna = random_dna(320);
         for pattern in [IEDERA_PATTERN, IEDERA_ALTERNATE_PATTERN, "--#-##", "#"] {
             let seed = Seed::new(pattern).unwrap();
             for length in 0..dna.len() {
@@ -270,16 +424,8 @@ mod tests {
         if seed.backend() != Kernel::Avx2 {
             return;
         }
-        let mut state = 2026u64;
         let length = STREAM_MIN_KEYS + IEDERA_PATTERN.len() + 62;
-        let dna: Vec<_> = (0..length)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                b"ACGTacgt"[(state & 7) as usize]
-            })
-            .collect();
+        let dna = random_dna(length);
         let mut expected = vec![0; seed.output_size(length)];
         let mut output = vec![0; expected.len()];
         seed.encode(&dna, &mut expected, Backend::Scalar).unwrap();
