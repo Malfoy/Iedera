@@ -194,6 +194,10 @@ static AVX2_BMI2 void encode_bootstrap(const spaced_seed_plan *plan, const char 
     }
 }
 
+static inline bool use_avx2_bootstrap(const spaced_seed_plan *plan, size_t initial) {
+    return initial && plan->span <= BOOTSTRAP_MAX_SPAN && __builtin_cpu_supports("bmi2");
+}
+
 /* Store a pair of iterations in window order. VEXTRACTI128 stores the upper
  * halves directly, without a separate cross-lane permutation. */
 static AVX2 inline void store_avx2_pair(uint64_t *output, size_t stride,
@@ -220,6 +224,7 @@ static AVX2 inline void store_avx2_pair(uint64_t *output, size_t stride,
 #define SIMD_DECODE_TAIL decode_avx2_tail
 #define SIMD_STORE_PAIR store_avx2_pair
 #define SIMD_BOOTSTRAP encode_bootstrap
+#define SIMD_USE_BOOTSTRAP(plan, count, initial, distance) use_avx2_bootstrap(plan, initial)
 #include "seed_simd_kernel.inc"
 
 /* Whole cache-line output stripes allow the write-combining buffers to
@@ -247,6 +252,7 @@ static AVX2 inline void store_avx2_stream(uint64_t *output, size_t stride,
 #define SIMD_DECODE decode_avx2
 #define SIMD_STORE store_avx2_stream
 #define SIMD_BOOTSTRAP encode_bootstrap
+#define SIMD_USE_BOOTSTRAP(plan, count, initial, distance) use_avx2_bootstrap(plan, initial)
 #define SIMD_STREAMING 1
 #include "seed_simd_kernel.inc"
 
@@ -409,6 +415,53 @@ static inline vec128 decode_simd128(const char *base, size_t stride) {
                              wasm_v128_and(bytes, wasm_u8x16_splat(15)));
 }
 
+/* Gather four adjacent startup windows in four 32-bit lanes. */
+static inline v128_t append_start(v128_t keys, const char *dna, v128_t table) {
+    const v128_t bytes = wasm_v128_load32_zero(dna);
+    const v128_t digits = wasm_i8x16_swizzle(table, wasm_v128_and(bytes, wasm_u8x16_splat(15)));
+    const v128_t expanded = wasm_u32x4_extend_low_u16x8(wasm_u16x8_extend_low_u8x16(digits));
+    return wasm_v128_or(wasm_i32x4_shl(keys, 2), expanded);
+}
+
+static v128_t bootstrap_wasm_half(const char *dna, const size_t *offsets,
+                                 size_t selected, v128_t table) {
+    v128_t keys = wasm_i32x4_splat(0);
+    while (selected >= 4) {
+        v128_t bytes = wasm_v128_load32_zero(dna + offsets[0]);
+        bytes = wasm_v128_load32_lane(dna + offsets[1], bytes, 1);
+        bytes = wasm_v128_load32_lane(dna + offsets[2], bytes, 2);
+        bytes = wasm_v128_load32_lane(dna + offsets[3], bytes, 3);
+        const v128_t digits = wasm_i8x16_swizzle(table, wasm_v128_and(bytes, wasm_u8x16_splat(15)));
+        const v128_t words = wasm_i8x16_shuffle(digits, digits,
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        /* Each top byte receives its four codes with weights 64, 16, 4, 1.
+         * Lower bytes have sums of at most 63 and cannot carry into it. */
+        const v128_t next = wasm_u32x4_shr(wasm_i32x4_mul(words, wasm_i32x4_splat(0x40100401)), 24);
+        keys = wasm_v128_or(wasm_i32x4_shl(keys, 8), next);
+        offsets += 4;
+        selected -= 4;
+    }
+    for (size_t i = 0; i < selected; ++i) {
+        keys = append_start(keys, dna + offsets[i], table);
+    }
+    return keys;
+}
+
+static void bootstrap_wasm(const spaced_seed_plan *plan, const char *dna,
+                            size_t available, size_t count, uint64_t *keys) {
+    (void)available;
+    const v128_t table = wasm_v128_load(code_by_nibble);
+    const size_t high = plan->weight > 16 ? plan->weight - 16 : 0;
+    const v128_t first = bootstrap_wasm_half(dna, plan->offsets, high, table);
+    const v128_t second = bootstrap_wasm_half(dna, plan->offsets + high, plan->weight - high, table);
+    uint32_t upper[4], lower[4];
+    wasm_v128_store(upper, first);
+    wasm_v128_store(lower, second);
+    for (size_t i = 0; i < count; ++i) {
+        keys[i] = ((uint64_t)upper[i] << 32) | lower[i];
+    }
+}
+
 static inline void store_pair128(uint64_t *output, size_t stride, vec128 a, vec128 b) {
     wasm_v128_store(output, wasm_i64x2_shuffle(a, b, 0, 2));
     wasm_v128_store(output + stride, wasm_i64x2_shuffle(a, b, 1, 3));
@@ -427,7 +480,80 @@ static inline void store_simd128(uint64_t *output, size_t stride,
 #define SIMD_LANES 2
 #define SIMD_DECODE decode_simd128
 #define SIMD_STORE store_simd128
+#if SEED_WASM
+#define SIMD_BOOTSTRAP bootstrap_wasm
+#define SIMD_USE_BOOTSTRAP(plan, count, initial, distance) \
+    ((count) >= 4 && (distance) >= 3 && (plan)->weight >= 8)
+#endif
 #include "seed_simd_kernel.inc"
+#endif
+
+#if SEED_WASM
+typedef struct vec128_pair {
+    v128_t first;
+    v128_t second;
+} vec128_pair;
+
+static inline vec128_pair splat_pair(uint64_t value) {
+    const v128_t v = wasm_i64x2_splat(value);
+    return (vec128_pair){v, v};
+}
+
+static inline vec128_pair load_pair(const uint64_t *words) {
+    return (vec128_pair){wasm_v128_load(words), wasm_v128_load(words + 2)};
+}
+
+static inline vec128_pair and_pair(vec128_pair a, vec128_pair b) {
+    return (vec128_pair){wasm_v128_and(a.first, b.first), wasm_v128_and(a.second, b.second)};
+}
+
+static inline vec128_pair merge_pair(vec128_pair h, vec128_pair m, vec128_pair key) {
+    return (vec128_pair){wasm_v128_or(wasm_v128_and(h.first, m.first), key.first),
+                         wasm_v128_or(wasm_v128_and(h.second, m.second), key.second)};
+}
+
+static inline vec128_pair shift_left_pair(vec128_pair a, int n) {
+    return (vec128_pair){wasm_i64x2_shl(a.first, n), wasm_i64x2_shl(a.second, n)};
+}
+
+static inline vec128_pair shift_right_pair(vec128_pair a, int n) {
+    return (vec128_pair){wasm_u64x2_shr(a.first, n), wasm_u64x2_shr(a.second, n)};
+}
+
+static inline vec128_pair decode_pair(const char *base, size_t stride) {
+    return (vec128_pair){decode_simd128(base, stride), decode_simd128(base + 2 * stride, stride)};
+}
+
+static inline void store_wasm_pair(uint64_t *output, size_t stride, vec128_pair a, vec128_pair b) {
+    store_pair128(output, stride, a.first, b.first);
+    store_pair128(output + 2 * stride, stride, a.second, b.second);
+}
+
+#define SIMD_NAME encode_wasm_four
+#define SIMD_TARGET
+#define SIMD_VECTOR vec128_pair
+#define SIMD_LANES 4
+#define SIMD_SPLAT splat_pair
+#define SIMD_LOAD load_pair
+#define SIMD_AND and_pair
+#define SIMD_MERGE merge_pair
+#define SIMD_SHL shift_left_pair
+#define SIMD_SHR shift_right_pair
+#define SIMD_DECODE decode_pair
+#define SIMD_STORE_PAIR store_wasm_pair
+#define SIMD_BOOTSTRAP bootstrap_wasm
+#define SIMD_USE_BOOTSTRAP(plan, count, initial, distance) \
+    ((count) >= 4 && (distance) >= 3 && (plan)->weight >= 8)
+#include "seed_simd_kernel.inc"
+
+static void encode_wasm_dispatch(const spaced_seed_plan *plan, const char *dna, uint64_t *output,
+                                 size_t count, size_t distance) {
+    if (count >= 8192) {
+        encode_wasm_four(plan, dna, output, count, distance);
+    } else {
+        encode_simd128(plan, dna, output, count, distance);
+    }
+}
 #endif
 
 typedef struct simd_backend {
@@ -447,7 +573,7 @@ static const simd_backend *choose_simd(const spaced_seed_plan *plan) {
 #if SEED_NEON
     static const simd_backend simd128 = {"NEON", valid_simd128, encode_simd128};
 #else
-    static const simd_backend simd128 = {"Wasm SIMD128", valid_simd128, encode_simd128};
+    static const simd_backend simd128 = {"Wasm SIMD128", valid_simd128, encode_wasm_dispatch};
 #endif
     return &simd128;
 #endif

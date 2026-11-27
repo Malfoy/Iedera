@@ -34,7 +34,7 @@ to the window starting at input index `i`.
 | x86-64 | AVX-512F + AVX-512BW, eight streams | Runtime CPU and OS feature detection |
 | x86-64 | AVX2, four streams | Runtime fallback on GCC, Clang, and Rust |
 | AArch64 | Arm NEON, two streams | Little-endian builds with NEON enabled |
-| WebAssembly | SIMD128, two streams | Build with SIMD128 enabled |
+| WebAssembly | SIMD128, two or four streams | Build with SIMD128 enabled |
 | Any | Scalar | Available explicitly and as a fallback |
 
 SIMD kernels handle up to three skipped bases between adjacent selections.
@@ -50,7 +50,10 @@ On short AVX2 inputs, the encoder can finish each stripe with a two-, four-,
 or six-step SIMD block. It uses full eight-step blocks for larger cached
 outputs. At 64 MiB of keys, AVX2 switches to non-temporal stores with
 64-byte-aligned stripes. WebAssembly SIMD128 combines four validation vectors
-before checking the result, processing 64 input bytes per check.
+before checking the result, processing 64 input bytes per check. For spaced
+patterns with three or four lookback steps, it can initialize four adjacent
+windows in parallel, packing four selected bases per vector multiply. It
+uses four rolling streams at 8,192 output keys and two on shorter inputs.
 
 ## C and C++ builds
 
@@ -183,9 +186,10 @@ validation and ordered output stores.
 | 1,048,576 | 0.266 | 0.269 |
 | 16,777,216 | 0.291 | 0.294 |
 
-The WebAssembly SIMD128 build, run under Node 24 on the same machine, took
-about 0.51 ns/key on the 65,536-base input. The AVX-512 and Arm NEON tests
-below validate keys under emulation.
+Under Node 24 on the same machine, the Wasm SIMD128 build took 1.060 ns/key
+in C/C++ and 1.079 ns/key in Rust on a 150-base input. Both took 0.473 ns/key
+at 65,536 bases. The AVX-512 and Arm NEON tests below validate keys under
+emulation.
 
 The tests compare both Iedera patterns and custom patterns against scalar
 extraction. They check byte validation, short inputs, output boundaries, and

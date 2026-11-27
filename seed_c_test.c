@@ -29,7 +29,7 @@ static void compare(const char *dna, size_t length, const char *pattern,
 }
 
 int main(int argc, char **argv) {
-    enum { LENGTH = 4096 };
+    enum { LENGTH = 9997 };
     static char dna[LENGTH + 1];
     static uint64_t actual[LENGTH + 9], reference[LENGTH];
     uint32_t state = 2026;

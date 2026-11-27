@@ -18,7 +18,7 @@ static SIMD_TARGET SEED_INLINE void SEED_KERNEL(_encode)(
     size_t distance) {
     const size_t initial = count < distance ? count : distance;
 #ifdef SIMD_BOOTSTRAP
-    const bool packed = initial && plan->span <= BOOTSTRAP_MAX_SPAN && __builtin_cpu_supports("bmi2");
+    const bool packed = SIMD_USE_BOOTSTRAP(plan, count, initial, distance);
     if (packed) {
         SIMD_BOOTSTRAP(plan, dna, count + (plan->span - 1), initial, output);
     } else
@@ -195,5 +195,6 @@ static SIMD_TARGET void SIMD_NAME(const spaced_seed_plan *plan, const char *dna,
 #undef SIMD_STORE
 #undef SIMD_STORE_PAIR
 #undef SIMD_BOOTSTRAP
+#undef SIMD_USE_BOOTSTRAP
 
 #undef SIMD_STREAMING

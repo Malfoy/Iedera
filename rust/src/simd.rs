@@ -10,12 +10,12 @@ fn prepare<const LANES: usize, const DISTANCE: usize>(
     seed: &Seed,
     dna: &[u8],
     output: &mut [u64],
-    packed: bool,
+    accelerated: bool,
     align_keys: usize,
     step: usize,
 ) -> Option<(usize, usize)> {
     let initial = DISTANCE.min(output.len());
-    initialize_keys(seed, dna, &mut output[..initial], packed);
+    initialize_keys(seed, dna, &mut output[..initial], accelerated);
 
     let alignment = (output.as_ptr() as usize / size_of::<u64>() + DISTANCE) % align_keys;
     let prefix = DISTANCE + (align_keys - alignment) % align_keys;
@@ -47,28 +47,41 @@ fn finish_scalar<const DISTANCE: usize>(
 }
 
 #[inline]
-fn packed_bootstrap_available(seed: &Seed) -> bool {
+fn accelerated_bootstrap_available<const DISTANCE: usize>(seed: &Seed, count: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         // The span plus three additional windows must fit in two packed words.
-        seed.span <= 61 && std::is_x86_feature_detected!("bmi2")
+        count != 0 && seed.span <= 61 && std::is_x86_feature_detected!("bmi2")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        let _ = seed;
+        count >= 4 && DISTANCE >= 3 && seed.weight >= 8
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128"),
+    )))]
+    {
+        let _ = (seed, count);
         false
     }
 }
 
 #[inline]
-fn initialize_keys(seed: &Seed, dna: &[u8], keys: &mut [u64], packed: bool) {
+fn initialize_keys(seed: &Seed, dna: &[u8], keys: &mut [u64], accelerated: bool) {
     #[cfg(target_arch = "x86_64")]
-    if packed {
+    if accelerated {
         // The AVX2 caller has checked BMI2 and the supported seed span.
         unsafe { avx2::encode_bootstrap(seed, dna, keys) };
         return;
     }
-    let _ = packed;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if accelerated {
+        // The seed has at least four complete windows from this start.
+        unsafe { wasm::encode_bootstrap(seed, dna, keys) };
+        return;
+    }
+    let _ = accelerated;
     for (i, key) in keys.iter_mut().enumerate() {
         *key = seed.encode_word(&dna[i..]);
     }
@@ -81,7 +94,7 @@ fn initialize_history<const LANES: usize, const DISTANCE: usize>(
     output: &[u64],
     prefix: usize,
     stride: usize,
-    packed: bool,
+    accelerated: bool,
 ) -> [[u64; LANES]; DISTANCE] {
     let mut words = [[0; LANES]; DISTANCE];
     for (lag, row) in words.iter_mut().enumerate() {
@@ -90,7 +103,7 @@ fn initialize_history<const LANES: usize, const DISTANCE: usize>(
     for lane in 1..LANES {
         let start = prefix + lane * stride - DISTANCE;
         let mut keys = [0; DISTANCE];
-        initialize_keys(seed, &dna[start..], &mut keys, packed);
+        initialize_keys(seed, &dna[start..], &mut keys, accelerated);
         for (row, key) in words.iter_mut().zip(keys.into_iter().rev()) {
             row[lane] = key << 2;
         }
@@ -101,6 +114,9 @@ fn initialize_history<const LANES: usize, const DISTANCE: usize>(
 macro_rules! store_pair_if {
     (pair, $output:expr, $stride:expr, $($vectors:expr),+) => {
         store_pair($output, $stride, $($vectors),+);
+    };
+    (wasm_four, $output:expr, $stride:expr, $($vectors:expr),+) => {
+        store_pair_if!(pair, $output, $stride, $($vectors),+);
     };
     ($stores:ident, $output:expr, $stride:expr, $($vectors:expr),+) => {};
 }
@@ -134,6 +150,9 @@ macro_rules! store_four_if {
     (stream, $output:expr, $stride:expr, $($vectors:expr),+) => {
         store_four($output, $stride, $($vectors),+);
     };
+    (wasm_two, $output:expr, $stride:expr, $($vectors:expr),+) => {
+        store_four_if!(four, $output, $stride, $($vectors),+);
+    };
     ($stores:ident, $output:expr, $stride:expr, $($vectors:expr),+) => {};
 }
 
@@ -162,10 +181,15 @@ macro_rules! use_partial_blocks {
     };
 }
 
-macro_rules! dispatch_stream_if {
+macro_rules! dispatch_alternate_if {
     (pair, $seed:expr, $dna:expr, $output:expr) => {
         if $output.len() >= STREAM_MIN_KEYS {
             return unsafe { streaming::run($seed, $dna, $output) };
+        }
+    };
+    (wasm_two, $seed:expr, $dna:expr, $output:expr) => {
+        if $output.len() >= FOUR_STRIPE_MIN_KEYS {
+            return unsafe { four_stripe::run($seed, $dna, $output) };
         }
     };
     ($stores:ident, $seed:expr, $dna:expr, $output:expr) => {};
@@ -187,7 +211,7 @@ macro_rules! finish_kernel {
 
 // Each instantiation supplies the vector operations and transposes for one ISA.
 macro_rules! rolling_kernel {
-    ($feature:literal, $vector:ty, $lanes:tt, $stores:ident, $bmi2:literal) => {
+    ($feature:literal, $vector:ty, $lanes:tt, $stores:ident, $accelerate_bootstrap:literal) => {
         #[inline]
         #[target_feature(enable = $feature)]
         fn roll<const DISTANCE: usize>(
@@ -216,12 +240,17 @@ macro_rules! rolling_kernel {
             dna: &[u8],
             output: &mut [u64],
         ) {
-            let packed =
-                $bmi2 && !output.is_empty() && crate::simd::packed_bootstrap_available(seed);
+            let accelerated = $accelerate_bootstrap
+                && crate::simd::accelerated_bootstrap_available::<DISTANCE>(seed, output.len());
             let alignment = stripe_alignment!($stores, $lanes, PARTIAL);
             let step = if PARTIAL { 2 } else { crate::simd::STEPS };
             let Some((prefix, stride)) = crate::simd::prepare::<$lanes, DISTANCE>(
-                seed, dna, output, packed, alignment, step,
+                seed,
+                dna,
+                output,
+                accelerated,
+                alignment,
+                step,
             ) else {
                 return;
             };
@@ -229,7 +258,12 @@ macro_rules! rolling_kernel {
             let low_bits = splat(3);
             let mut history = [splat(0); 4];
             for (lag, keys) in crate::simd::initialize_history::<$lanes, DISTANCE>(
-                seed, dna, output, prefix, stride, packed,
+                seed,
+                dna,
+                output,
+                prefix,
+                stride,
+                accelerated,
             )
             .iter()
             .enumerate()
@@ -357,7 +391,7 @@ macro_rules! rolling_kernel {
             dna: &[u8],
             output: &mut [u64],
         ) -> Result<(), crate::Error> {
-            dispatch_stream_if!($stores, seed, dna, output);
+            dispatch_alternate_if!($stores, seed, dna, output);
             if !valid(dna) {
                 return Err(crate::Error::InvalidDna);
             }
