@@ -1,0 +1,288 @@
+use crate::{Seed, base_code};
+
+const STEPS: usize = 8;
+const CODE_BY_NIBBLE: [u8; 16] = [0, 0, 0, 1, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+const UPPERCASE_BY_NIBBLE: [u8; 16] = [
+    255, b'A', 255, b'C', b'T', 255, 255, b'G', 255, 255, 255, 255, 255, 255, 255, 255,
+];
+
+fn prepare<const LANES: usize, const DISTANCE: usize>(
+    seed: &Seed,
+    dna: &[u8],
+    output: &mut [u64],
+    packed: bool,
+) -> Option<(usize, usize)> {
+    let initial = DISTANCE.min(output.len());
+    initialize_keys(seed, dna, &mut output[..initial], packed);
+
+    let alignment = (output.as_ptr() as usize / size_of::<u64>() + DISTANCE) % LANES;
+    let prefix = DISTANCE + (LANES - alignment) % LANES;
+    let stride = output.len().saturating_sub(prefix) / (LANES * STEPS) * STEPS;
+    if stride == 0 {
+        finish_scalar::<DISTANCE>(seed, dna, output, initial, output.len());
+        return None;
+    }
+    finish_scalar::<DISTANCE>(seed, dna, output, initial, prefix);
+    Some((prefix, stride))
+}
+
+fn finish_scalar<const DISTANCE: usize>(
+    seed: &Seed,
+    dna: &[u8],
+    output: &mut [u64],
+    begin: usize,
+    end: usize,
+) {
+    let last = seed.offsets[seed.weight - 1];
+    for i in begin..end {
+        let mut key = base_code(dna[i + last]);
+        for distance in 1..=DISTANCE {
+            key |= (output[i - distance] << 2) & seed.masks[distance - 1];
+        }
+        output[i] = key;
+    }
+}
+
+#[inline]
+fn packed_bootstrap_available(seed: &Seed) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // The span plus three additional windows must fit in two packed words.
+        seed.span <= 61 && std::is_x86_feature_detected!("bmi2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = seed;
+        false
+    }
+}
+
+#[inline]
+fn initialize_keys(seed: &Seed, dna: &[u8], keys: &mut [u64], packed: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if packed {
+        // The AVX2 caller has checked BMI2 and the supported seed span.
+        unsafe { avx2::encode_bootstrap(seed, dna, keys) };
+        return;
+    }
+    let _ = packed;
+    for (i, key) in keys.iter_mut().enumerate() {
+        *key = seed.encode_word(&dna[i..]);
+    }
+}
+
+#[inline]
+fn initialize_history<const LANES: usize, const DISTANCE: usize>(
+    seed: &Seed,
+    dna: &[u8],
+    output: &[u64],
+    prefix: usize,
+    stride: usize,
+    packed: bool,
+) -> [[u64; LANES]; DISTANCE] {
+    let mut words = [[0; LANES]; DISTANCE];
+    for (lag, row) in words.iter_mut().enumerate() {
+        row[0] = output[prefix - 1 - lag] << 2;
+    }
+    for lane in 1..LANES {
+        let start = prefix + lane * stride - DISTANCE;
+        let mut keys = [0; DISTANCE];
+        initialize_keys(seed, &dna[start..], &mut keys, packed);
+        for (row, key) in words.iter_mut().zip(keys.into_iter().rev()) {
+            row[lane] = key << 2;
+        }
+    }
+    words
+}
+
+macro_rules! store_pair_if {
+    (pair, $output:expr, $stride:expr, $($vectors:expr),+) => {
+        store_pair($output, $stride, $($vectors),+);
+    };
+    ($stores:ident, $output:expr, $stride:expr, $($vectors:expr),+) => {};
+}
+
+macro_rules! store_four_if {
+    (four, $output:expr, $stride:expr, $($vectors:expr),+) => {
+        store_four($output, $stride, $($vectors),+);
+    };
+    ($stores:ident, $output:expr, $stride:expr, $($vectors:expr),+) => {};
+}
+
+macro_rules! store_eight_if {
+    (eight, $output:expr, $stride:expr, $($vectors:expr),+) => {
+        store_eight($output, $stride, $($vectors),+);
+    };
+    ($stores:ident, $output:expr, $stride:expr, $($vectors:expr),+) => {};
+}
+
+// Each instantiation supplies the vector operations and transposes for one ISA.
+macro_rules! rolling_kernel {
+    ($feature:literal, $vector:ty, $lanes:tt, $stores:ident, $bmi2:literal) => {
+        #[inline]
+        #[target_feature(enable = $feature)]
+        fn roll<const DISTANCE: usize>(
+            mut newest: $vector,
+            h1: $vector,
+            h2: $vector,
+            h3: $vector,
+            h4: $vector,
+            masks: [$vector; 4],
+        ) -> $vector {
+            if DISTANCE >= 4 {
+                newest = merge(h4, masks[3], newest);
+            }
+            if DISTANCE >= 3 {
+                newest = merge(h3, masks[2], newest);
+            }
+            if DISTANCE >= 2 {
+                newest = merge(h2, masks[1], newest);
+            }
+            merge(h1, masks[0], newest)
+        }
+
+        #[target_feature(enable = $feature)]
+        fn encode<const DISTANCE: usize>(seed: &Seed, dna: &[u8], output: &mut [u64]) {
+            let packed = $bmi2 && !output.is_empty() && super::packed_bootstrap_available(seed);
+            let Some((prefix, stride)) =
+                super::prepare::<$lanes, DISTANCE>(seed, dna, output, packed)
+            else {
+                return;
+            };
+            let masks = seed.masks.map(|mask| splat(mask));
+            let low_bits = splat(3);
+            let mut history = [splat(0); 4];
+            for (lag, keys) in super::initialize_history::<$lanes, DISTANCE>(
+                seed, dna, output, prefix, stride, packed,
+            )
+            .iter()
+            .enumerate()
+            {
+                // The temporary array holds exactly one vector of initialized lanes.
+                history[lag] = unsafe { load(keys.as_ptr()) };
+            }
+            let [mut h1, mut h2, mut h3, mut h4] = history;
+            let last = seed.offsets[seed.weight - 1];
+
+            // Each lane has stride complete seed windows. A block reads eight
+            // newly selected bytes per lane, so all loads are within the input.
+            // The initialized output covers the prefix, every stripe, and the
+            // scalar tail. The prefix aligns vector stores in each stripe.
+            unsafe {
+                let newest = dna.as_ptr().add(prefix + last);
+                let out = output.as_mut_ptr().add(prefix);
+                for i in (0..stride).step_by(super::STEPS) {
+                    let bases = decode(newest.add(i), stride);
+                    let a = roll::<DISTANCE>(and(bases, low_bits), h1, h2, h3, h4, masks);
+                    let sa = shift_left::<2>(a);
+                    let b = roll::<DISTANCE>(
+                        and(shift_right::<8>(bases), low_bits),
+                        sa,
+                        h1,
+                        h2,
+                        h3,
+                        masks,
+                    );
+                    store_pair_if!($stores, out.add(i), stride, a, b);
+                    let sb = shift_left::<2>(b);
+                    let c = roll::<DISTANCE>(
+                        and(shift_right::<16>(bases), low_bits),
+                        sb,
+                        sa,
+                        h1,
+                        h2,
+                        masks,
+                    );
+                    let sc = shift_left::<2>(c);
+                    let d = roll::<DISTANCE>(
+                        and(shift_right::<24>(bases), low_bits),
+                        sc,
+                        sb,
+                        sa,
+                        h1,
+                        masks,
+                    );
+                    let sd = shift_left::<2>(d);
+                    store_pair_if!($stores, out.add(i + 2), stride, c, d);
+                    store_four_if!($stores, out.add(i), stride, a, b, c, d);
+                    let e = roll::<DISTANCE>(
+                        and(shift_right::<32>(bases), low_bits),
+                        sd,
+                        sc,
+                        sb,
+                        sa,
+                        masks,
+                    );
+                    let se = shift_left::<2>(e);
+                    let f = roll::<DISTANCE>(
+                        and(shift_right::<40>(bases), low_bits),
+                        se,
+                        sd,
+                        sc,
+                        sb,
+                        masks,
+                    );
+                    store_pair_if!($stores, out.add(i + 4), stride, e, f);
+                    let sf = shift_left::<2>(f);
+                    let g = roll::<DISTANCE>(
+                        and(shift_right::<48>(bases), low_bits),
+                        sf,
+                        se,
+                        sd,
+                        sc,
+                        masks,
+                    );
+                    let sg = shift_left::<2>(g);
+                    let h = roll::<DISTANCE>(
+                        and(shift_right::<56>(bases), low_bits),
+                        sg,
+                        sf,
+                        se,
+                        sd,
+                        masks,
+                    );
+                    store_pair_if!($stores, out.add(i + 6), stride, g, h);
+                    store_four_if!($stores, out.add(i + 4), stride, e, f, g, h);
+                    store_eight_if!($stores, out.add(i), stride, a, b, c, d, e, f, g, h);
+                    [h1, h2, h3, h4] = [shift_left::<2>(h), sg, sf, se];
+                }
+            }
+
+            super::finish_scalar::<DISTANCE>(
+                seed,
+                dna,
+                output,
+                prefix + $lanes * stride,
+                output.len(),
+            );
+        }
+
+        #[target_feature(enable = $feature)]
+        pub(crate) unsafe fn run(
+            seed: &Seed,
+            dna: &[u8],
+            output: &mut [u64],
+        ) -> Result<(), crate::Error> {
+            if !valid(dna) {
+                return Err(crate::Error::InvalidDna);
+            }
+            match seed.max_distance {
+                1 => encode::<1>(seed, dna, output),
+                2 => encode::<2>(seed, dna, output),
+                3 => encode::<3>(seed, dna, output),
+                4 => encode::<4>(seed, dna, output),
+                _ => unreachable!("SIMD is selected for a lookback distance of at most four"),
+            }
+            Ok(())
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) mod avx2;
+#[cfg(target_arch = "x86_64")]
+pub(super) mod avx512;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(super) mod neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) mod wasm;

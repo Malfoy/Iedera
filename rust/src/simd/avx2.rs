@@ -1,0 +1,152 @@
+use super::{CODE_BY_NIBBLE, UPPERCASE_BY_NIBBLE};
+use crate::{Seed, valid_scalar};
+use core::arch::x86_64::*;
+
+#[target_feature(enable = "avx2")]
+fn valid(dna: &[u8]) -> bool {
+    let mut chunks = dna.chunks_exact(32);
+    // The lookup table has 16 bytes, and each full input chunk has 32 bytes.
+    unsafe {
+        let table =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(UPPERCASE_BY_NIBBLE.as_ptr().cast()));
+        let uppercase_mask = _mm256_set1_epi8(0xdfu8 as i8);
+        for chunk in &mut chunks {
+            let raw = _mm256_loadu_si256(chunk.as_ptr().cast());
+            let expected = _mm256_shuffle_epi8(table, raw);
+            let uppercase = _mm256_and_si256(raw, uppercase_mask);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(uppercase, expected)) != -1 {
+                return false;
+            }
+        }
+    }
+    valid_scalar(chunks.remainder())
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn splat(value: u64) -> __m256i {
+    _mm256_set1_epi64x(value as i64)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load(address: *const u64) -> __m256i {
+    unsafe { _mm256_loadu_si256(address.cast()) }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn and(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_and_si256(a, b)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn merge(history: __m256i, mask: __m256i, newest: __m256i) -> __m256i {
+    _mm256_or_si256(_mm256_and_si256(history, mask), newest)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn shift_left<const BITS: i32>(bits: __m256i) -> __m256i {
+    _mm256_slli_epi64::<BITS>(bits)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn shift_right<const BITS: i32>(bits: __m256i) -> __m256i {
+    _mm256_srli_epi64::<BITS>(bits)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn decode(dna: *const u8, stride: usize) -> __m256i {
+    // Each lane receives eight consecutive bytes from its own stripe.
+    unsafe {
+        let bytes = _mm256_setr_epi64x(
+            dna.cast::<i64>().read_unaligned(),
+            dna.add(stride).cast::<i64>().read_unaligned(),
+            dna.add(2 * stride).cast::<i64>().read_unaligned(),
+            dna.add(3 * stride).cast::<i64>().read_unaligned(),
+        );
+        let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(CODE_BY_NIBBLE.as_ptr().cast()));
+        _mm256_shuffle_epi8(table, bytes)
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+fn pack_bootstrap_word(dna: &[u8]) -> u64 {
+    let mut padded = [0u8; 32];
+    let data = if dna.len() < padded.len() {
+        padded[..dna.len()].copy_from_slice(dna);
+        padded.as_ptr()
+    } else {
+        dna.as_ptr()
+    };
+    // The pointer addresses either a complete input chunk or its padded copy.
+    let (bytes, table) = unsafe {
+        (
+            _mm256_loadu_si256(data.cast()),
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(CODE_BY_NIBBLE.as_ptr().cast())),
+        )
+    };
+    let digits = _mm256_shuffle_epi8(table, bytes);
+    let pairs = _mm256_maddubs_epi16(digits, _mm256_set1_epi16(0x0104));
+    let quads = _mm256_madd_epi16(pairs, _mm256_set1_epi32(0x00010010));
+    let reverse = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        12, 8, 4, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    ));
+    let packed = _mm256_shuffle_epi8(quads, reverse);
+    let upper = _mm_cvtsi128_si32(_mm256_castsi256_si128(packed)) as u32;
+    let lower = _mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(packed)) as u32;
+    (u64::from(upper) << 32) | u64::from(lower)
+}
+
+/// Compute up to four starting keys from two overlapping packed words.
+///
+/// The caller must check AVX2, BMI2, a seed span of at most 61 and a complete
+/// input window for each output key. `keys` must be nonempty.
+#[target_feature(enable = "avx2,bmi2")]
+pub(super) unsafe fn encode_bootstrap(seed: &Seed, dna: &[u8], keys: &mut [u64]) {
+    let mut high = pack_bootstrap_word(dna);
+    let mut low = if seed.offsets[seed.weight - 1] + keys.len() > 32 {
+        pack_bootstrap_word(&dna[32..])
+    } else {
+        0
+    };
+    let [high_mask, low_mask] = seed.bootstrap_masks;
+    for key in keys {
+        // The shift can be 64 only when all selected positions are in `low`.
+        let upper = if high_mask == 0 {
+            0
+        } else {
+            _pext_u64(high, high_mask) << seed.bootstrap_tail_shift
+        };
+        *key = upper | _pext_u64(low, low_mask);
+        high = (high << 2) | (low >> 62);
+        low <<= 2;
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn store_pair(output: *mut u64, stride: usize, a: __m256i, b: __m256i) {
+    let ab_lo = _mm256_unpacklo_epi64(a, b);
+    let ab_hi = _mm256_unpackhi_epi64(a, b);
+    // The upper halves can go directly to memory with VEXTRACTI128.
+    unsafe {
+        _mm_store_si128(output.cast(), _mm256_castsi256_si128(ab_lo));
+        _mm_store_si128(output.add(stride).cast(), _mm256_castsi256_si128(ab_hi));
+        _mm_store_si128(
+            output.add(2 * stride).cast(),
+            _mm256_extracti128_si256::<1>(ab_lo),
+        );
+        _mm_store_si128(
+            output.add(3 * stride).cast(),
+            _mm256_extracti128_si256::<1>(ab_hi),
+        );
+    }
+}
+
+rolling_kernel!("avx2", __m256i, 4, pair, true);

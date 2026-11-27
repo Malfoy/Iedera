@@ -1,0 +1,42 @@
+cmake_minimum_required(VERSION 3.16)
+project(spaced_seed LANGUAGES C)
+
+option(SPACED_SEED_BUILD_CPP "Build the C++ API and benchmark" ON)
+option(SPACED_SEED_WASM_SIMD "Enable SIMD128 when building for WebAssembly" ON)
+
+add_library(spaced_seed_c spaced_seed.c)
+target_include_directories(spaced_seed_c PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(spaced_seed_c PUBLIC c_std_11)
+
+if(CMAKE_SYSTEM_NAME MATCHES "^(Emscripten|WASI)$"
+   OR CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm" OR CMAKE_C_COMPILER_TARGET MATCHES "^wasm")
+    if(SPACED_SEED_WASM_SIMD)
+        set(spaced_seed_wasm_flag -msimd128)
+    else()
+        set(spaced_seed_wasm_flag -mno-simd128)
+    endif()
+    target_compile_options(spaced_seed_c PUBLIC ${spaced_seed_wasm_flag})
+    target_link_options(spaced_seed_c INTERFACE ${spaced_seed_wasm_flag})
+endif()
+
+if(SPACED_SEED_BUILD_CPP)
+    enable_language(CXX)
+    add_library(spaced_seed spaced_seed.cpp)
+    target_compile_features(spaced_seed PUBLIC cxx_std_20)
+    target_link_libraries(spaced_seed PUBLIC spaced_seed_c)
+
+    add_executable(seed_bench seed_bench.cpp)
+    target_link_libraries(seed_bench PRIVATE spaced_seed)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(seed_c_test seed_c_test.c)
+    target_link_libraries(seed_c_test PRIVATE spaced_seed_c)
+    add_test(NAME seed_c_test COMMAND seed_c_test)
+    if(SPACED_SEED_BUILD_CPP)
+        add_executable(seed_test seed_test.cpp)
+        target_link_libraries(seed_test PRIVATE spaced_seed)
+        add_test(NAME seed_test COMMAND seed_test)
+    endif()
+endif()
