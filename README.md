@@ -46,6 +46,12 @@ scalar extraction. On x86-64 with AVX2 and BMI2, the kernel can initialize
 several rolling windows from two packed words using `PEXT`. AVX2 stores
 extract the upper halves directly after pairing consecutive windows.
 
+On short AVX2 inputs, the encoder can finish each stripe with a two-, four-,
+or six-step SIMD block. It uses full eight-step blocks for larger cached
+outputs. At 64 MiB of keys, AVX2 switches to non-temporal stores with
+64-byte-aligned stripes. WebAssembly SIMD128 combines four validation vectors
+before checking the result, processing 64 input bytes per check.
+
 ## C and C++ builds
 
 ```sh
@@ -171,10 +177,15 @@ validation and ordered output stores.
 
 | Input bases | C/C++ AVX2, ns/key | Rust AVX2, ns/key |
 | ---: | ---: | ---: |
-| 150 | 0.610 | 1.254 |
-| 512 | 0.325 | 0.349 |
-| 65,536 | 0.254 | 0.253 |
-| 1,048,576 | 0.285 | 0.283 |
+| 150 | 0.594 | 0.762 |
+| 240 | 0.422 | 0.518 |
+| 65,536 | 0.237 | 0.239 |
+| 1,048,576 | 0.266 | 0.269 |
+| 16,777,216 | 0.291 | 0.294 |
+
+The WebAssembly SIMD128 build, run under Node 24 on the same machine, took
+about 0.51 ns/key on the 65,536-base input. The AVX-512 and Arm NEON tests
+below validate keys under emulation.
 
 The tests compare both Iedera patterns and custom patterns against scalar
 extraction. They check byte validation, short inputs, output boundaries, and

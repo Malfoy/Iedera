@@ -26,12 +26,25 @@ static SIMD_TARGET SEED_INLINE void SEED_KERNEL(_encode)(
     {
         encode_scalar(plan, dna, output, initial);
     }
-    const size_t prefix = prepare_stripes(plan, dna, output, initial, count, distance, SIMD_LANES);
+#ifdef SIMD_STREAMING
+    const size_t align_keys = 8;
+#elif defined(SIMD_DECODE_TAIL)
+    /* Keep whole eight-step stripes for larger cached outputs. */
+    const bool use_partial = count < 8192;
+    const size_t align_keys = use_partial ? 2 : SIMD_LANES;
+#else
+    const size_t align_keys = SIMD_LANES;
+#endif
+    const size_t prefix = prepare_stripes(plan, dna, output, initial, count, distance,
+                                          SIMD_LANES, align_keys);
     if (prefix == 0) return;
     dna += prefix;
     output += prefix;
     count -= prefix;
-    const size_t stride = count / (SIMD_LANES * STEPS) * STEPS;
+    size_t stride = count / (SIMD_LANES * STEPS) * STEPS;
+#ifdef SIMD_DECODE_TAIL
+    if (use_partial) stride = count / (SIMD_LANES * 2) * 2;
+#endif
     const size_t last = plan->offsets[plan->weight - 1];
     const SIMD_VECTOR m1 = SIMD_SPLAT(plan->masks[0]);
     const SIMD_VECTOR m2 = SIMD_SPLAT(plan->masks[1]);
@@ -71,10 +84,15 @@ static SIMD_TARGET SEED_INLINE void SEED_KERNEL(_encode)(
 
     SIMD_VECTOR h1 = history[0], h2 = history[1], h3 = history[2], h4 = history[3];
     const char *newest = dna + last;
-    for (size_t i = 0; i < stride; i += STEPS) {
-        const SIMD_VECTOR bases = SIMD_DECODE(newest + i, stride);
+#ifdef SIMD_DECODE_TAIL
+    const size_t complete = stride / STEPS * STEPS;
+#else
+    const size_t complete = stride;
+#endif
 #define STEP(newest, a, b, c, d) SEED_KERNEL(_roll)(distance, newest, a, b, c, d, m1, m2, m3, m4)
 #define BASE(byte) SIMD_AND(SIMD_SHR(bases, (byte) * 8), low_bits)
+    for (size_t i = 0; i < complete; i += STEPS) {
+        const SIMD_VECTOR bases = SIMD_DECODE(newest + i, stride);
         const SIMD_VECTOR a = STEP(SIMD_AND(bases, low_bits), h1, h2, h3, h4);
         const SIMD_VECTOR sa = SIMD_SHL(a, 2);
         const SIMD_VECTOR b = STEP(BASE(1), sa, h1, h2, h3);
@@ -112,10 +130,41 @@ static SIMD_TARGET SEED_INLINE void SEED_KERNEL(_encode)(
         h2 = sg;
         h3 = sf;
         h4 = se;
+    }
+#ifdef SIMD_DECODE_TAIL
+    const size_t steps = stride - complete;
+    if (steps) {
+        const SIMD_VECTOR bases = SIMD_DECODE_TAIL(newest + complete, stride, steps);
+        const SIMD_VECTOR a = STEP(SIMD_AND(bases, low_bits), h1, h2, h3, h4);
+        const SIMD_VECTOR sa = SIMD_SHL(a, 2);
+        const SIMD_VECTOR b = STEP(BASE(1), sa, h1, h2, h3);
+        SIMD_STORE_PAIR(output + complete, stride, a, b);
+        if (steps >= 4) {
+            const SIMD_VECTOR sb = SIMD_SHL(b, 2);
+            const SIMD_VECTOR c = STEP(BASE(2), sb, sa, h1, h2);
+            const SIMD_VECTOR sc = SIMD_SHL(c, 2);
+            const SIMD_VECTOR d = STEP(BASE(3), sc, sb, sa, h1);
+            SIMD_STORE_PAIR(output + complete + 2, stride, c, d);
+            if (steps == 6) {
+                const SIMD_VECTOR sd = SIMD_SHL(d, 2);
+                const SIMD_VECTOR e = STEP(BASE(4), sd, sc, sb, sa);
+                const SIMD_VECTOR se = SIMD_SHL(e, 2);
+                const SIMD_VECTOR f = STEP(BASE(5), se, sd, sc, sb);
+                SIMD_STORE_PAIR(output + complete + 4, stride, e, f);
+            }
+        }
+    }
+#endif
 #undef BASE
 #undef STEP
-    }
+#ifdef SIMD_STREAMING
+    const size_t vectorized = SIMD_LANES * stride;
+    /* Keep cached scalar tail writes outside the streamed region. */
+    encode_scalar(plan, dna + vectorized, output + vectorized, count - vectorized);
+    _mm_sfence();
+#else
     finish_scalar(dna, output, SIMD_LANES * stride, count, last, plan->masks, distance);
+#endif
 }
 
 static SIMD_TARGET void SIMD_NAME(const spaced_seed_plan *plan, const char *dna,
@@ -142,6 +191,9 @@ static SIMD_TARGET void SIMD_NAME(const spaced_seed_plan *plan, const char *dna,
 #undef SIMD_SHL
 #undef SIMD_SHR
 #undef SIMD_DECODE
+#undef SIMD_DECODE_TAIL
 #undef SIMD_STORE
 #undef SIMD_STORE_PAIR
 #undef SIMD_BOOTSTRAP
+
+#undef SIMD_STREAMING

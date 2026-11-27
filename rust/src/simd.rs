@@ -11,14 +11,17 @@ fn prepare<const LANES: usize, const DISTANCE: usize>(
     dna: &[u8],
     output: &mut [u64],
     packed: bool,
+    align_keys: usize,
+    step: usize,
 ) -> Option<(usize, usize)> {
     let initial = DISTANCE.min(output.len());
     initialize_keys(seed, dna, &mut output[..initial], packed);
 
-    let alignment = (output.as_ptr() as usize / size_of::<u64>() + DISTANCE) % LANES;
-    let prefix = DISTANCE + (LANES - alignment) % LANES;
-    let stride = output.len().saturating_sub(prefix) / (LANES * STEPS) * STEPS;
-    if stride == 0 {
+    let alignment = (output.as_ptr() as usize / size_of::<u64>() + DISTANCE) % align_keys;
+    let prefix = DISTANCE + (align_keys - alignment) % align_keys;
+    let usable = output.len().saturating_sub(prefix);
+    let stride = usable / (LANES * step) * step;
+    if usable < LANES * STEPS {
         finish_scalar::<DISTANCE>(seed, dna, output, initial, output.len());
         return None;
     }
@@ -102,8 +105,33 @@ macro_rules! store_pair_if {
     ($stores:ident, $output:expr, $stride:expr, $($vectors:expr),+) => {};
 }
 
+macro_rules! encode_partial_pairs {
+    (pair, $distance:ident, $out:expr, $newest:expr, $stride:expr, $low:expr, $masks:expr,
+     $h1:ident, $h2:ident, $h3:ident, $h4:ident, $complete:ident) => {{
+        for i in ($complete..$stride).step_by(2) {
+            let bases = decode_pair($newest.add(i), $stride);
+            let a = roll::<$distance>(and(bases, $low), $h1, $h2, $h3, $h4, $masks);
+            let sa = shift_left::<2>(a);
+            let b = roll::<$distance>(
+                and(shift_right::<8>(bases), $low),
+                sa,
+                $h1,
+                $h2,
+                $h3,
+                $masks,
+            );
+            store_pair($out.add(i), $stride, a, b);
+            [$h1, $h2, $h3, $h4] = [shift_left::<2>(b), sa, $h1, $h2];
+        }
+    }};
+    ($stores:ident, $($arg:tt)*) => {};
+}
+
 macro_rules! store_four_if {
     (four, $output:expr, $stride:expr, $($vectors:expr),+) => {
+        store_four($output, $stride, $($vectors),+);
+    };
+    (stream, $output:expr, $stride:expr, $($vectors:expr),+) => {
         store_four($output, $stride, $($vectors),+);
     };
     ($stores:ident, $output:expr, $stride:expr, $($vectors:expr),+) => {};
@@ -114,6 +142,47 @@ macro_rules! store_eight_if {
         store_eight($output, $stride, $($vectors),+);
     };
     ($stores:ident, $output:expr, $stride:expr, $($vectors:expr),+) => {};
+}
+
+macro_rules! stripe_alignment {
+    (stream, $lanes:tt, $partial:ident) => {
+        8
+    };
+    ($stores:ident, $lanes:tt, $partial:ident) => {
+        if $partial { 2 } else { $lanes }
+    };
+}
+
+macro_rules! use_partial_blocks {
+    (pair, $count:expr) => {
+        $count < PARTIAL_BLOCK_LIMIT_KEYS
+    };
+    ($stores:ident, $count:expr) => {
+        false
+    };
+}
+
+macro_rules! dispatch_stream_if {
+    (pair, $seed:expr, $dna:expr, $output:expr) => {
+        if $output.len() >= STREAM_MIN_KEYS {
+            return unsafe { streaming::run($seed, $dna, $output) };
+        }
+    };
+    ($stores:ident, $seed:expr, $dna:expr, $output:expr) => {};
+}
+
+macro_rules! finish_kernel {
+    (stream, $distance:ident, $seed:expr, $dna:expr, $output:expr, $begin:expr) => {
+        // The scalar tail starts on the next cache line and never reads streamed keys.
+        // The fence orders all non-temporal writes before returning to the caller.
+        fence();
+        for (i, key) in $output[$begin..].iter_mut().enumerate() {
+            *key = $seed.encode_word(&$dna[$begin + i..]);
+        }
+    };
+    ($stores:ident, $distance:ident, $seed:expr, $dna:expr, $output:expr, $begin:expr) => {
+        crate::simd::finish_scalar::<$distance>($seed, $dna, $output, $begin, $output.len());
+    };
 }
 
 // Each instantiation supplies the vector operations and transposes for one ISA.
@@ -142,17 +211,24 @@ macro_rules! rolling_kernel {
         }
 
         #[target_feature(enable = $feature)]
-        fn encode<const DISTANCE: usize>(seed: &Seed, dna: &[u8], output: &mut [u64]) {
-            let packed = $bmi2 && !output.is_empty() && super::packed_bootstrap_available(seed);
-            let Some((prefix, stride)) =
-                super::prepare::<$lanes, DISTANCE>(seed, dna, output, packed)
-            else {
+        fn encode<const DISTANCE: usize, const PARTIAL: bool>(
+            seed: &Seed,
+            dna: &[u8],
+            output: &mut [u64],
+        ) {
+            let packed =
+                $bmi2 && !output.is_empty() && crate::simd::packed_bootstrap_available(seed);
+            let alignment = stripe_alignment!($stores, $lanes, PARTIAL);
+            let step = if PARTIAL { 2 } else { crate::simd::STEPS };
+            let Some((prefix, stride)) = crate::simd::prepare::<$lanes, DISTANCE>(
+                seed, dna, output, packed, alignment, step,
+            ) else {
                 return;
             };
             let masks = seed.masks.map(|mask| splat(mask));
             let low_bits = splat(3);
             let mut history = [splat(0); 4];
-            for (lag, keys) in super::initialize_history::<$lanes, DISTANCE>(
+            for (lag, keys) in crate::simd::initialize_history::<$lanes, DISTANCE>(
                 seed, dna, output, prefix, stride, packed,
             )
             .iter()
@@ -171,7 +247,12 @@ macro_rules! rolling_kernel {
             unsafe {
                 let newest = dna.as_ptr().add(prefix + last);
                 let out = output.as_mut_ptr().add(prefix);
-                for i in (0..stride).step_by(super::STEPS) {
+                let full = if PARTIAL {
+                    stride / crate::simd::STEPS * crate::simd::STEPS
+                } else {
+                    stride
+                };
+                for i in (0..full).step_by(crate::simd::STEPS) {
                     let bases = decode(newest.add(i), stride);
                     let a = roll::<DISTANCE>(and(bases, low_bits), h1, h2, h3, h4, masks);
                     let sa = shift_left::<2>(a);
@@ -246,15 +327,28 @@ macro_rules! rolling_kernel {
                     store_eight_if!($stores, out.add(i), stride, a, b, c, d, e, f, g, h);
                     [h1, h2, h3, h4] = [shift_left::<2>(h), sg, sf, se];
                 }
+                if PARTIAL {
+                    encode_partial_pairs!(
+                        $stores, DISTANCE, out, newest, stride, low_bits, masks, h1, h2, h3, h4,
+                        full
+                    );
+                }
             }
 
-            super::finish_scalar::<DISTANCE>(
-                seed,
-                dna,
-                output,
-                prefix + $lanes * stride,
-                output.len(),
-            );
+            let tail = prefix + $lanes * stride;
+            finish_kernel!($stores, DISTANCE, seed, dna, output, tail);
+        }
+
+        #[inline]
+        #[target_feature(enable = $feature)]
+        fn encode_by_distance<const PARTIAL: bool>(seed: &Seed, dna: &[u8], output: &mut [u64]) {
+            match seed.max_distance {
+                1 => encode::<1, PARTIAL>(seed, dna, output),
+                2 => encode::<2, PARTIAL>(seed, dna, output),
+                3 => encode::<3, PARTIAL>(seed, dna, output),
+                4 => encode::<4, PARTIAL>(seed, dna, output),
+                _ => unreachable!("SIMD is selected for a lookback distance of at most four"),
+            }
         }
 
         #[target_feature(enable = $feature)]
@@ -263,15 +357,14 @@ macro_rules! rolling_kernel {
             dna: &[u8],
             output: &mut [u64],
         ) -> Result<(), crate::Error> {
+            dispatch_stream_if!($stores, seed, dna, output);
             if !valid(dna) {
                 return Err(crate::Error::InvalidDna);
             }
-            match seed.max_distance {
-                1 => encode::<1>(seed, dna, output),
-                2 => encode::<2>(seed, dna, output),
-                3 => encode::<3>(seed, dna, output),
-                4 => encode::<4>(seed, dna, output),
-                _ => unreachable!("SIMD is selected for a lookback distance of at most four"),
+            if use_partial_blocks!($stores, output.len()) {
+                encode_by_distance::<true>(seed, dna, output);
+            } else {
+                encode_by_distance::<false>(seed, dna, output);
             }
             Ok(())
         }

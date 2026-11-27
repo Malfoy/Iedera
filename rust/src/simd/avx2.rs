@@ -75,6 +75,22 @@ unsafe fn decode(dna: *const u8, stride: usize) -> __m256i {
 }
 
 #[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_pair(dna: *const u8, stride: usize) -> __m256i {
+    // Read exactly two bytes per stripe at the end of the vector run.
+    unsafe {
+        let bytes = _mm256_setr_epi64x(
+            i64::from(dna.cast::<u16>().read_unaligned()),
+            i64::from(dna.add(stride).cast::<u16>().read_unaligned()),
+            i64::from(dna.add(2 * stride).cast::<u16>().read_unaligned()),
+            i64::from(dna.add(3 * stride).cast::<u16>().read_unaligned()),
+        );
+        let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(CODE_BY_NIBBLE.as_ptr().cast()));
+        _mm256_shuffle_epi8(table, bytes)
+    }
+}
+
+#[inline]
 #[target_feature(enable = "avx2,bmi2")]
 fn pack_bootstrap_word(dna: &[u8]) -> u64 {
     let mut padded = [0u8; 32];
@@ -150,3 +166,124 @@ unsafe fn store_pair(output: *mut u64, stride: usize, a: __m256i, b: __m256i) {
 }
 
 rolling_kernel!("avx2", __m256i, 4, pair, true);
+
+// Narrower stripes reduce scalar tail work on short inputs. Full-width cached
+// stripes perform better as the output grows, until streaming stores take over.
+const PARTIAL_BLOCK_LIMIT_KEYS: usize = 8192;
+const STREAM_MIN_KEYS: usize = 8 * 1024 * 1024;
+
+mod streaming {
+    use super::{and, decode, load, merge, shift_left, shift_right, splat, valid};
+    use crate::Seed;
+    use core::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_four(
+        output: *mut u64,
+        stride: usize,
+        a: __m256i,
+        b: __m256i,
+        c: __m256i,
+        d: __m256i,
+    ) {
+        let ab_lo = _mm256_unpacklo_epi64(a, b);
+        let ab_hi = _mm256_unpackhi_epi64(a, b);
+        let cd_lo = _mm256_unpacklo_epi64(c, d);
+        let cd_hi = _mm256_unpackhi_epi64(c, d);
+        // Each stripe starts on a cache line. Consecutive calls write its two halves.
+        unsafe {
+            _mm256_stream_si256(
+                output.cast(),
+                _mm256_permute2x128_si256::<0x20>(ab_lo, cd_lo),
+            );
+            _mm256_stream_si256(
+                output.add(stride).cast(),
+                _mm256_permute2x128_si256::<0x20>(ab_hi, cd_hi),
+            );
+            _mm256_stream_si256(
+                output.add(2 * stride).cast(),
+                _mm256_permute2x128_si256::<0x31>(ab_lo, cd_lo),
+            );
+            _mm256_stream_si256(
+                output.add(3 * stride).cast(),
+                _mm256_permute2x128_si256::<0x31>(ab_hi, cd_hi),
+            );
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn fence() {
+        // _mm_sfence requires unsafe on the minimum supported Rust 1.89.
+        #[allow(unused_unsafe)]
+        unsafe {
+            _mm_sfence()
+        };
+    }
+
+    rolling_kernel!("avx2", __m256i, 4, stream, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Backend, IEDERA_ALTERNATE_PATTERN, IEDERA_PATTERN, Kernel};
+
+    #[test]
+    fn forced_streaming_for_all_output_alignments() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut state = 2026u64;
+        let dna: Vec<_> = (0..320)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b"ACGTacgt"[(state & 7) as usize]
+            })
+            .collect();
+        for pattern in [IEDERA_PATTERN, IEDERA_ALTERNATE_PATTERN, "--#-##", "#"] {
+            let seed = Seed::new(pattern).unwrap();
+            for length in 0..dna.len() {
+                let input = &dna[..length];
+                let count = seed.output_size(length);
+                let mut expected = vec![0; count];
+                seed.encode(input, &mut expected, Backend::Scalar).unwrap();
+                for offset in 0..8 {
+                    let mut output = vec![17; offset + count + 2];
+                    unsafe { streaming::run(&seed, input, &mut output[offset..offset + count]) }
+                        .unwrap();
+                    assert!(output[..offset].iter().all(|&key| key == 17));
+                    assert_eq!(&output[offset..offset + count], expected);
+                    assert_eq!(&output[offset + count..], [17, 17]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "allocates 128 MiB across two output buffers"]
+    fn streaming_threshold_matches_scalar() {
+        let seed = Seed::new(IEDERA_PATTERN).unwrap();
+        if seed.backend() != Kernel::Avx2 {
+            return;
+        }
+        let mut state = 2026u64;
+        let length = STREAM_MIN_KEYS + IEDERA_PATTERN.len() + 62;
+        let dna: Vec<_> = (0..length)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b"ACGTacgt"[(state & 7) as usize]
+            })
+            .collect();
+        let mut expected = vec![0; seed.output_size(length)];
+        let mut output = vec![0; expected.len()];
+        seed.encode(&dna, &mut expected, Backend::Scalar).unwrap();
+        seed.encode(&dna, &mut output, Backend::Automatic).unwrap();
+        assert_eq!(output, expected);
+    }
+}

@@ -2,24 +2,55 @@ use super::{CODE_BY_NIBBLE, UPPERCASE_BY_NIBBLE};
 use crate::{Seed, valid_scalar};
 use core::arch::wasm32::*;
 
+#[inline]
+#[target_feature(enable = "simd128")]
+fn valid_mask(raw: v128, table: v128, uppercase_mask: v128, nibble_mask: v128) -> v128 {
+    let expected = i8x16_swizzle(table, v128_and(raw, nibble_mask));
+    i8x16_eq(v128_and(raw, uppercase_mask), expected)
+}
+
 #[target_feature(enable = "simd128")]
 fn valid(dna: &[u8]) -> bool {
-    let mut chunks = dna.chunks_exact(16);
-    // The table and each full input chunk contain 16 bytes.
+    let mut blocks = dna.chunks_exact(64);
+    let mut tail = blocks.remainder().chunks_exact(16);
+    // The table and each vector load contain 16 bytes. Every block has four vectors.
     unsafe {
         let table = v128_load(UPPERCASE_BY_NIBBLE.as_ptr().cast());
         let uppercase_mask = u8x16_splat(0xdf);
         let nibble_mask = u8x16_splat(0x0f);
-        for chunk in &mut chunks {
+        for block in &mut blocks {
+            let p = block.as_ptr();
+            let a = valid_mask(v128_load(p.cast()), table, uppercase_mask, nibble_mask);
+            let b = valid_mask(
+                v128_load(p.add(16).cast()),
+                table,
+                uppercase_mask,
+                nibble_mask,
+            );
+            let c = valid_mask(
+                v128_load(p.add(32).cast()),
+                table,
+                uppercase_mask,
+                nibble_mask,
+            );
+            let d = valid_mask(
+                v128_load(p.add(48).cast()),
+                table,
+                uppercase_mask,
+                nibble_mask,
+            );
+            if !i8x16_all_true(v128_and(v128_and(a, b), v128_and(c, d))) {
+                return false;
+            }
+        }
+        for chunk in &mut tail {
             let raw = v128_load(chunk.as_ptr().cast());
-            let expected = i8x16_swizzle(table, v128_and(raw, nibble_mask));
-            let uppercase = v128_and(raw, uppercase_mask);
-            if !i8x16_all_true(i8x16_eq(uppercase, expected)) {
+            if !i8x16_all_true(valid_mask(raw, table, uppercase_mask, nibble_mask)) {
                 return false;
             }
         }
     }
-    valid_scalar(chunks.remainder())
+    valid_scalar(tail.remainder())
 }
 
 #[inline]

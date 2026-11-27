@@ -41,7 +41,7 @@ fn compared(seed: &Seed, dna: &[u8], expected: &[u64], start: usize, backend: Ba
 #[test]
 fn ordered_full_width_and_random_patterns() {
     let mut state = 2026;
-    let dna: Vec<_> = (0..8192)
+    let dna: Vec<_> = (0..9000)
         .map(|_| b"ACGTacgt"[random(&mut state) & 7])
         .collect();
     for pattern in [
@@ -55,7 +55,7 @@ fn ordered_full_width_and_random_patterns() {
     ] {
         let seed = Seed::new(pattern).unwrap();
         assert_eq!(seed.output_size(usize::MAX), usize::MAX - pattern.len() + 1);
-        for length in (0..150).chain([dna.len() - 1]) {
+        for length in (0..150).chain([8190, 8191, 8192].map(|offset| pattern.len() + offset)) {
             let input = &dna[1..1 + length];
             let expected = reference(input, pattern);
             for start in 0..8 {
@@ -126,7 +126,9 @@ fn errors_do_not_write_output() {
             if b"ACGTacgt".contains(&byte) {
                 continue;
             }
-            for position in [0, 15, 16, 31, 32, 63, 64, 299] {
+            for position in [
+                0, 15, 16, 31, 32, 47, 48, 63, 64, 255, 256, 271, 272, 287, 288, 299,
+            ] {
                 let mut dna = [b't'; 300];
                 dna[position] = byte;
                 assert_eq!(

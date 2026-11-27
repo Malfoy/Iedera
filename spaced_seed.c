@@ -77,15 +77,17 @@ static SEED_INLINE void finish_scalar(const char *dna, uint64_t *output,
 
 static SEED_INLINE size_t prepare_stripes(const spaced_seed_plan *plan, const char *dna,
                                          uint64_t *output, size_t initial, size_t count,
-                                         size_t distance, size_t lanes) {
+                                         size_t distance, size_t lanes, size_t align_keys) {
     const size_t last = plan->offsets[plan->weight - 1];
-    if (count < distance + lanes - 1 + lanes * STEPS) {
+    const size_t prefix_alignment = align_keys > lanes ? align_keys : lanes;
+    if (count < distance + prefix_alignment - 1 + lanes * STEPS) {
         finish_scalar(dna, output, initial, count, last, plan->masks, distance);
         return 0;
     }
     /* Align the first vector store and keep each stripe equally aligned. */
-    const size_t misalignment = ((uintptr_t)(output + distance) / sizeof(*output)) % lanes;
-    const size_t prefix = distance + (lanes - misalignment) % lanes;
+    const size_t align_mask = align_keys - 1;
+    const size_t misalignment = ((uintptr_t)(output + distance) / sizeof(*output)) & align_mask;
+    const size_t prefix = distance + ((align_keys - misalignment) & align_mask);
     finish_scalar(dna, output, distance, prefix, last, plan->masks, distance);
     return prefix;
 }
@@ -120,6 +122,31 @@ static AVX2 inline __m256i decode_avx2(const char *base, size_t stride) {
     const __m256i bytes = _mm256_setr_epi64x(load_eight(base), load_eight(base + stride),
                                             load_eight(base + 2 * stride),
                                             load_eight(base + 3 * stride));
+    const __m256i table = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128((const __m128i_u *)code_by_nibble));
+    return _mm256_shuffle_epi8(table, bytes);
+}
+
+static AVX2 inline __m256i decode_avx2_tail(const char *base, size_t stride, size_t steps) {
+    const char *last = base + 3 * stride;
+    uint64_t partial;
+    if (steps == 2) {
+        uint16_t pair;
+        memcpy(&pair, last, sizeof(pair));
+        partial = pair;
+    } else {
+        uint32_t quartet;
+        memcpy(&quartet, last, sizeof(quartet));
+        partial = quartet;
+        if (steps == 6) {
+            uint16_t pair;
+            memcpy(&pair, last + 4, sizeof(pair));
+            partial |= (uint64_t)pair << 32;
+        }
+    }
+    /* The first three stripes can safely load eight bytes from following windows. */
+    const __m256i bytes = _mm256_setr_epi64x(load_eight(base), load_eight(base + stride),
+                                            load_eight(base + 2 * stride), partial);
     const __m256i table = _mm256_broadcastsi128_si256(
         _mm_loadu_si128((const __m128i_u *)code_by_nibble));
     return _mm256_shuffle_epi8(table, bytes);
@@ -190,9 +217,51 @@ static AVX2 inline void store_avx2_pair(uint64_t *output, size_t stride,
 #define SIMD_SHL _mm256_slli_epi64
 #define SIMD_SHR _mm256_srli_epi64
 #define SIMD_DECODE decode_avx2
+#define SIMD_DECODE_TAIL decode_avx2_tail
 #define SIMD_STORE_PAIR store_avx2_pair
 #define SIMD_BOOTSTRAP encode_bootstrap
 #include "seed_simd_kernel.inc"
+
+/* Whole cache-line output stripes allow the write-combining buffers to
+ * combine two adjacent 32-byte non-temporal stores. */
+static AVX2 inline void store_avx2_stream(uint64_t *output, size_t stride,
+                                        __m256i a, __m256i b, __m256i c, __m256i d) {
+    const __m256i ab_lo = _mm256_unpacklo_epi64(a, b), ab_hi = _mm256_unpackhi_epi64(a, b);
+    const __m256i cd_lo = _mm256_unpacklo_epi64(c, d), cd_hi = _mm256_unpackhi_epi64(c, d);
+    _mm256_stream_si256((__m256i *)output, _mm256_permute2x128_si256(ab_lo, cd_lo, 0x20));
+    _mm256_stream_si256((__m256i *)(output + stride), _mm256_permute2x128_si256(ab_hi, cd_hi, 0x20));
+    _mm256_stream_si256((__m256i *)(output + 2 * stride), _mm256_permute2x128_si256(ab_lo, cd_lo, 0x31));
+    _mm256_stream_si256((__m256i *)(output + 3 * stride), _mm256_permute2x128_si256(ab_hi, cd_hi, 0x31));
+}
+
+#define SIMD_NAME encode_avx2_stream
+#define SIMD_TARGET AVX2
+#define SIMD_VECTOR __m256i
+#define SIMD_LANES 4
+#define SIMD_SPLAT _mm256_set1_epi64x
+#define SIMD_LOAD(words) _mm256_loadu_si256((const __m256i_u *)(words))
+#define SIMD_AND _mm256_and_si256
+#define SIMD_MERGE(h, m, key) _mm256_or_si256(_mm256_and_si256(h, m), key)
+#define SIMD_SHL _mm256_slli_epi64
+#define SIMD_SHR _mm256_srli_epi64
+#define SIMD_DECODE decode_avx2
+#define SIMD_STORE store_avx2_stream
+#define SIMD_BOOTSTRAP encode_bootstrap
+#define SIMD_STREAMING 1
+#include "seed_simd_kernel.inc"
+
+#ifndef AVX2_STREAM_MIN_KEYS
+#define AVX2_STREAM_MIN_KEYS (8u * 1024u * 1024u)
+#endif
+
+static void encode_avx2_dispatch(const spaced_seed_plan *plan, const char *dna,
+                                 uint64_t *output, size_t count, size_t distance) {
+    if (count >= AVX2_STREAM_MIN_KEYS) {
+        encode_avx2_stream(plan, dna, output, count, distance);
+    } else {
+        encode_avx2(plan, dna, output, count, distance);
+    }
+}
 
 static AVX512 bool valid_avx512(const char *dna, size_t length) {
     const __m512i table = _mm512_broadcast_i32x4(
@@ -307,13 +376,27 @@ typedef v128_t vec128;
 #define SIMD_SHL wasm_i64x2_shl
 #define SIMD_SHR wasm_u64x2_shr
 
+static inline v128_t valid_wasm_bytes(const char *dna, v128_t table) {
+    const v128_t bytes = wasm_v128_load(dna);
+    const v128_t uppercase = wasm_v128_and(bytes, wasm_u8x16_splat(0xdf));
+    const v128_t expected = wasm_i8x16_swizzle(table, wasm_v128_and(bytes, wasm_u8x16_splat(15)));
+    return wasm_i8x16_eq(uppercase, expected);
+}
+
 static bool valid_simd128(const char *dna, size_t length) {
     const v128_t table = wasm_v128_load(upper_by_nibble);
+    while (length >= 64) {
+        const v128_t a = valid_wasm_bytes(dna, table);
+        const v128_t b = valid_wasm_bytes(dna + 16, table);
+        const v128_t c = valid_wasm_bytes(dna + 32, table);
+        const v128_t d = valid_wasm_bytes(dna + 48, table);
+        const v128_t all = wasm_v128_and(wasm_v128_and(a, b), wasm_v128_and(c, d));
+        if (!wasm_i8x16_all_true(all)) return false;
+        dna += 64;
+        length -= 64;
+    }
     while (length >= 16) {
-        const v128_t bytes = wasm_v128_load(dna);
-        const v128_t uppercase = wasm_v128_and(bytes, wasm_u8x16_splat(0xdf));
-        const v128_t expected = wasm_i8x16_swizzle(table, wasm_v128_and(bytes, wasm_u8x16_splat(15)));
-        if (!wasm_i8x16_all_true(wasm_i8x16_eq(uppercase, expected))) return false;
+        if (!wasm_i8x16_all_true(valid_wasm_bytes(dna, table))) return false;
         dna += 16;
         length -= 16;
     }
@@ -357,7 +440,7 @@ static const simd_backend *choose_simd(const spaced_seed_plan *plan) {
     if (plan == NULL || plan->max_distance > 4) return NULL;
 #if SEED_X86
     static const simd_backend avx512 = {"AVX-512", valid_avx512, encode_avx512};
-    static const simd_backend avx2 = {"AVX2", valid_avx2, encode_avx2};
+    static const simd_backend avx2 = {"AVX2", valid_avx2, encode_avx2_dispatch};
     if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) return &avx512;
     if (__builtin_cpu_supports("avx2")) return &avx2;
 #elif SEED_NEON || SEED_WASM
